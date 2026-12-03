@@ -1080,8 +1080,8 @@ class BluetoothRemoteApp:
                         self.update_status("Gefunden! Verbinde...", "#38bdf8")
                         try:
                             client = BleakClient(device, disconnected_callback=self.on_disconnect, timeout=10.0)
-                            connected = await client.connect()
-                            if connected:
+                            await client.connect()
+                            if client.is_connected:
                                 self.client = client
                                 self.connected = True
                                 self.update_status("✅ Verbunden & Bereit", "#4ade80")
@@ -1095,7 +1095,12 @@ class BluetoothRemoteApp:
                                 while not self._closing and self.connected and client.is_connected:
                                     await asyncio.sleep(1)
                             else:
+                                LOG.warning("Bleak meldet nach connect() keine aktive Verbindung zu %s", device.name)
                                 self.update_status("Verbindung abgelehnt.", "#ef4444")
+                                try:
+                                    await client.disconnect()
+                                except Exception:
+                                    pass
                         except Exception as exc:
                             LOG.warning("Verbindungsfehler: %s", exc)
                             self.update_status("Verbindungsfehler. Retry...", "#ef4444")
