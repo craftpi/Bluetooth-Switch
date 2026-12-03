@@ -513,6 +513,8 @@ class BluetoothRemoteApp:
         self.client = None
         self.connected = False
         self.battery_level = 0
+        self._battery_notify_enabled = False
+        self._last_ble_activity = 0.0
         self.startup_delay = startup_delay
         self.tray_icon = None
         self._closing = False
@@ -1087,12 +1089,33 @@ class BluetoothRemoteApp:
                                 self.update_status("✅ Verbunden & Bereit", "#4ade80")
 
                                 await client.start_notify(CHAR_BUTTON_UUID, self.notification_handler)
+                                self._last_ble_activity = time.monotonic()
+                                self._battery_notify_enabled = False
                                 try:
                                     await client.start_notify(CHAR_BATTERY_UUID, self.battery_handler)
+                                    self._battery_notify_enabled = True
                                 except Exception as exc:
-                                    LOG.info("Akku-Notify nicht verfügbar: %s", exc)
+                                    LOG.info("Akku-Notify nicht verfügbar; Heartbeat-Prüfung deaktiviert: %s", exc)
 
                                 while not self._closing and self.connected and client.is_connected:
+                                    if (
+                                        self._battery_notify_enabled
+                                        and time.monotonic() - self._last_ble_activity > 90
+                                    ):
+                                        LOG.warning("Seit über 90 Sekunden keine BLE-Notification; Verbindung wird neu aufgebaut.")
+                                        break
+                                    await asyncio.sleep(1)
+
+                                if not self._closing:
+                                    self.connected = False
+                                    if self.client is client:
+                                        self.client = None
+                                    self._battery_notify_enabled = False
+                                    try:
+                                        await client.disconnect()
+                                    except Exception as exc:
+                                        LOG.debug("Bereinigung nach BLE-Abbruch: %s", exc)
+                                    self.update_status("Verbindung verloren; suche erneut...", "#fbbf24")
                                     await asyncio.sleep(1)
                             else:
                                 LOG.warning("Bleak meldet nach connect() keine aktive Verbindung zu %s", device.name)
@@ -1116,14 +1139,19 @@ class BluetoothRemoteApp:
 
         await self._async_disconnect()
 
-    def on_disconnect(self, _client):
+    def on_disconnect(self, disconnected_client):
+        # Ignore delayed callbacks from an older client after a reconnect.
+        if self.client is not disconnected_client:
+            return
         self.connected = False
         self.client = None
+        self._battery_notify_enabled = False
         if not self._closing:
             self.update_status("Verbindung verloren.", "#ef4444")
 
     def notification_handler(self, _sender, data):
         try:
+            self._last_ble_activity = time.monotonic()
             value = int.from_bytes(data, byteorder="little")
             if value not in (1, 2, 3):
                 return
@@ -1175,6 +1203,7 @@ class BluetoothRemoteApp:
 
     def battery_handler(self, _sender, data):
         try:
+            self._last_ble_activity = time.monotonic()
             val = int.from_bytes(data, byteorder="little")
             if val == 255:
                 text = "⚡ Akku wird geladen..."
