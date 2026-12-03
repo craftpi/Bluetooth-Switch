@@ -1,10 +1,14 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 
+#include <Update.h>
+
 // --- KONFIGURATION ---
 #define SERVICE_UUID "12345678-1234-1234-1234-1234567890ab"
 #define CHAR_BUTTON_UUID "12345678-1234-1234-1234-1234567890ac"
 #define CHAR_BATTERY_UUID "12345678-1234-1234-1234-1234567890ad"
+#define SERVICE_OTA_UUID "12345678-1234-1234-1234-1234567890ae"
+#define CHAR_OTA_DATA_UUID "12345678-1234-1234-1234-1234567890af"
 
 // PINS
 const int buttonNextPin = 25;
@@ -37,6 +41,38 @@ bool deviceConnected = false;
 unsigned long lastActivityTime = 0;
 uint8_t pendingAction = 0; // 0=nichts, 1=next, 2=prev, 3=both
 
+// OTA Logik
+size_t updateSize = 0;
+size_t currentSize = 0;
+
+class MyOTACallbacks : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
+        (void)connInfo;
+        std::string rxValue = pChar->getValue();
+        uint8_t* data = (uint8_t*)rxValue.data();
+        size_t len = rxValue.length();
+        if (len == 4 && updateSize == 0) {
+            updateSize = (data[3] << 24) | (data[2] << 16) | (data[1] << 8) | data[0];
+            currentSize = 0;
+            if (!Update.begin(updateSize)) Update.printError(Serial);
+            Serial.printf("OTA Start: %u bytes\n", updateSize);
+        } else if (updateSize > 0) {
+            Update.write(data, len);
+            currentSize += len;
+            if (currentSize >= updateSize) {
+                if (Update.end(true)) {
+                    Serial.println("OTA Success! Restarting...");
+                    delay(500);
+                    ESP.restart();
+                } else {
+                    Update.printError(Serial);
+                    updateSize = 0;
+                }
+            }
+        }
+    }
+};
+
 // --- CALLBACKS FÜR NIMBLE 2.x ---
 class MyServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
@@ -52,6 +88,8 @@ class MyServerCallbacks : public NimBLEServerCallbacks {
     (void)reason;
     deviceConnected = false;
     Serial.println("CALLBACK: Gerät getrennt -> Starte Advertising...");
+    // Ein kleiner Delay hilft Windows, das alte Handle sauber zu schließen
+    delay(500); 
     NimBLEDevice::startAdvertising();
   }
 };
@@ -83,14 +121,17 @@ uint8_t getBatteryPercentage() {
   const int rawValue = sum / 5;
   const float voltage = (rawValue / BATTERY_ADC_MAX) * BATTERY_REF_VOLTAGE * BATTERY_DIVIDER_FACTOR;
   
-  // Einfache Heuristik für "Laden": Wenn Spannung > 4.3V (über LiPo Max), hängt es wahrscheinlich am USB
-  if (voltage > 4.3f) return BATTERY_CHARGING_SENTINEL;
+  Serial.printf("Battery Raw: %d, Voltage: %.2fV\n", rawValue, voltage);
+
+  // Heuristik für "Laden": LiPo Ladespannung liegt meist bei 4.2V. 
+  // Wir senken die Schwelle etwas, damit "Laden" sicher erkannt wird (z.B. 4.05V).
+  if (voltage > 4.05f) return BATTERY_CHARGING_SENTINEL;
 
   // Realistischere LiPo-Entladekurve (grob stückweise linear)
-  // 4.2V = 100%, 3.7V = 50%, 3.3V = 0%
+  // 4.1V = 100%, 3.7V = 50%, 3.3V = 0% (etwas konservativer)
   float percentage;
-  if (voltage >= 4.2f) percentage = 100.0f;
-  else if (voltage >= 3.7f) percentage = 50.0f + (voltage - 3.7f) * (50.0f / (4.2f - 3.7f));
+  if (voltage >= 4.1f) percentage = 100.0f;
+  else if (voltage >= 3.7f) percentage = 50.0f + (voltage - 3.7f) * (50.0f / (4.1f - 3.7f));
   else if (voltage >= 3.3f) percentage = (voltage - 3.3f) * (50.0f / (3.7f - 3.3f));
   else percentage = 0.0f;
 
@@ -154,7 +195,7 @@ void setup() {
   // NimBLE Init
   NimBLEDevice::init("Remote-Switch");
   NimBLEDevice::setSecurityAuth(false, false, false);
-  NimBLEDevice::setPower(ESP_PWR_LVL_P3); // P9 auf P3 senken für Stromersparnis
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9); // Zurück auf P9 für bessere Erkennung
 
   pServer = NimBLEDevice::createServer();
   pServer->setCallbacks(new MyServerCallbacks());
@@ -163,14 +204,18 @@ void setup() {
   pCharButton = pService->createCharacteristic(CHAR_BUTTON_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   pCharBattery = pService->createCharacteristic(CHAR_BATTERY_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   
+  // OTA Service
+  NimBLEService* pOTAService = pServer->createService(SERVICE_OTA_UUID);
+  NimBLECharacteristic* pCharOTA = pOTAService->createCharacteristic(CHAR_OTA_DATA_UUID, NIMBLE_PROPERTY::WRITE_NR);
+  pCharOTA->setCallbacks(new MyOTACallbacks());
+  
   // pService->start() wird in NimBLE 2.x nicht mehr benötigt, da Services automatisch starten.
 
   NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
-  NimBLEAdvertisementData advData;
-  advData.setFlags(0x06);
-  advData.addServiceUUID(SERVICE_UUID);
-  pAdvertising->setAdvertisementData(advData);
-  pAdvertising->setScanResponseData(advData);
+  pAdvertising->setName("Remote-Switch"); // Name explizit setzen
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->addServiceUUID(SERVICE_OTA_UUID);
+  pAdvertising->enableScanResponse(true);
   pAdvertising->start();
 
   updateActivity();
